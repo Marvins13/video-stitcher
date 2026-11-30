@@ -302,7 +302,7 @@ def build_reco_command(args, outfile, quality, minutes):
     """The reco invocation. minutes (1..180) becomes --end-time in seconds."""
     command = [
         args.reco, "camera",
-        "--left-device", "0", "--right-device", "1",
+        "--left-device", args.left_device, "--right-device", args.right_device,
         "-c", args.calibration,
         "-o", outfile,
         "--width", "3840", "--height", "1080",
@@ -770,6 +770,10 @@ def parse_args(argv=None):
     parser.add_argument("--reco", default="/home/arduino/bin/reco", help="reco binary")
     parser.add_argument("--calibration", default="/home/arduino/match2.json",
                         help="calibration JSON passed to reco as -c")
+    parser.add_argument("--left-device", default="0",
+                        help="camera ID of the physically left camera (default: 0)")
+    parser.add_argument("--right-device", default="1",
+                        help="camera ID of the physically right camera (default: 1)")
     parser.add_argument("--recordings", default="/home/arduino/recordings",
                         help="recordings directory (created if missing)")
     parser.add_argument("--runtime-dir", default="/dev/shm/reco-dashboard",
@@ -777,6 +781,8 @@ def parse_args(argv=None):
     args = parser.parse_args(argv)
     if not 1 <= args.port <= 65535:
         parser.error("--port must be between 1 and 65535")
+    if args.left_device == args.right_device:
+        parser.error("--left-device and --right-device must differ")
     return args
 
 

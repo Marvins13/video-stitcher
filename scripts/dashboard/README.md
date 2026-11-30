@@ -20,6 +20,8 @@ on a network without internet access.
 | `--port` | 8080 | HTTP port, bound on all interfaces |
 | `--reco` | `/home/arduino/bin/reco` | reco binary |
 | `--calibration` | `/home/arduino/match2.json` | passed to reco as `-c` |
+| `--left-device` | `0` | camera ID of the physically left camera, passed to reco |
+| `--right-device` | `1` | camera ID of the physically right camera, passed to reco |
 | `--recordings` | `/home/arduino/recordings` | output directory, created if missing |
 | `--runtime-dir` | `/dev/shm/reco-dashboard` | tmpfs directory, passed to reco as `--dashboard-dir`; also holds `reco.log` |
 
