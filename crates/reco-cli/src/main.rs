@@ -441,6 +441,13 @@ enum Commands {
         #[arg(long)]
         confidence_threshold: Option<f32>,
 
+        /// Run detection inline in the capture loop. By default a CPU
+        /// detector runs on a background thread so slow inference does not
+        /// stall capture (results arrive a few frames late). Inline mode
+        /// blocks capture for every detection.
+        #[arg(long, default_value_t = false)]
+        sync_detection: bool,
+
         /// Disable the constrained-look coverage clamp
         /// (FRICTION A13). When off, the viewport can pan into
         /// black panorama edges — useful for sweeping the full
@@ -905,6 +912,7 @@ fn main() -> anyhow::Result<()> {
             panner_config,
             panner_preset,
             confidence_threshold,
+            sync_detection,
             unconstrained,
             replay,
             replay_scale,
@@ -972,6 +980,7 @@ fn main() -> anyhow::Result<()> {
                     panner_preset: panner_preset.as_deref(),
                     panner_config_path: panner_config.as_deref(),
                     confidence_threshold,
+                    sync_detection,
                     unconstrained,
                     replay_path: replay.as_deref(),
                     replay_scale,

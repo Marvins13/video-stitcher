@@ -52,6 +52,9 @@ pub struct CameraRunConfig<'a> {
     /// Detector confidence threshold override in (0, 1); None keeps the
     /// backend default.
     pub confidence_threshold: Option<f32>,
+    /// Run detection inline in the capture loop instead of on a
+    /// background thread (CPU-frame paths only).
+    pub sync_detection: bool,
     /// Disable coverage-boundary clamp on the director output.
     /// Useful in sweep mode to cover the full panorama width.
     pub unconstrained: bool,
@@ -103,6 +106,7 @@ pub fn run_camera(
         panner_preset,
         panner_config_path,
         confidence_threshold,
+        sync_detection,
         unconstrained,
         replay_path,
         replay_scale,
@@ -688,6 +692,7 @@ pub fn run_camera(
     } else if use_nv12_capture {
         // NV12 path: skip nvvidconv format conversion, upload 2 planes
         let mut source = reco_io::gstreamer::camera::GstreamerNv12CameraSource::open(&cam_config)?;
+        enable_background_detection(&mut session, sync_detection);
 
         // Warm up: discard first frame (camera ISP + pipeline init)
         if let Some(pair) = source.next_pair()? {
@@ -731,6 +736,7 @@ pub fn run_camera(
         // I420 path: standard YUV420P upload with 3 planes
         use reco_core::source::FrameSource;
         let mut source = reco_io::gstreamer::camera::GstreamerCameraSource::open(&cam_config)?;
+        enable_background_detection(&mut session, sync_detection);
 
         let progress = helpers::ProgressReporter::new(30);
 
@@ -758,6 +764,23 @@ pub fn run_camera(
     }
 
     Ok(())
+}
+
+/// Move CPU detection off the capture loop unless `--sync-detection` is set.
+///
+/// Inline detection blocks capture for the whole inference (two cameras x
+/// ~160 ms for a CPU YOLO model on ARM), which drops frames and makes the
+/// file play too fast. A no-op when no detector is attached.
+fn enable_background_detection(session: &mut reco_core::session::StitchSession, sync: bool) {
+    if sync {
+        log::info!("Detection: synchronous (--sync-detection)");
+        return;
+    }
+    match session.enable_async_detection() {
+        Ok(true) => println!("Detection: background thread"),
+        Ok(false) => {}
+        Err(e) => log::warn!("Detection: background thread unavailable ({e}), running inline"),
+    }
 }
 
 fn nv12_to_yuv(

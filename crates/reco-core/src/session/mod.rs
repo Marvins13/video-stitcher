@@ -19,6 +19,8 @@
 /// Session type definitions, error types, and builder.
 pub mod types;
 
+/// Background CPU detection for live capture (see `StitchSession::enable_async_detection`).
+mod async_detection;
 /// Detection pipeline - also usable standalone without StitchSession.
 pub mod detection;
 /// Detection dispatch entry points (detect_and_update_director_* variants).
