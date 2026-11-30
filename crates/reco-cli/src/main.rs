@@ -474,6 +474,11 @@ enum Commands {
         /// Falls back to ~/imx477_profile.json if not specified.
         #[arg(long)]
         left_lens_profile: Option<String>,
+
+        /// Right camera lens profile JSON (for calibration).
+        /// Falls back to --left-lens-profile, then ~/imx477_profile.json.
+        #[arg(long)]
+        right_lens_profile: Option<String>,
     },
 
     /// Stitch live RPi CSI camera feeds via libcamera (rpicam-vid).
@@ -889,6 +894,7 @@ fn main() -> anyhow::Result<()> {
             live_calibrate,
             calibrate_frames,
             left_lens_profile,
+            right_lens_profile,
         } => {
             use reco_io::gstreamer::camera::CameraConfig;
 
@@ -918,7 +924,7 @@ fn main() -> anyhow::Result<()> {
                     capture_height,
                     calibrate_frames,
                     left_lens_profile.as_deref(),
-                    None,
+                    right_lens_profile.as_deref(),
                     &interrupted,
                 );
             }
