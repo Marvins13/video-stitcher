@@ -842,8 +842,11 @@ pub fn run_live_calibrate(
         })
     };
     let left_params = load_or_default(left_profile, capture_width, capture_height)?;
-    let right_params = load_or_default(right_profile, capture_width, capture_height)
-        .unwrap_or_else(|_| left_params.clone());
+    // Both cameras usually share a lens model: without a right profile, reuse the left one.
+    let right_params = match right_profile {
+        Some(_) => load_or_default(right_profile, capture_width, capture_height)?,
+        None => left_params.clone(),
+    };
 
     let gpu = reco_core::gpu::GpuContext::new_blocking()?;
     eprintln!("GPU: {}", gpu.gpu_name());
