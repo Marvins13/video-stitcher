@@ -264,45 +264,7 @@ pub fn run_stitch(args: StitchArgs<'_>, interrupted: &Arc<AtomicBool>) -> anyhow
         let tracking_failed = Arc::clone(&tracking_failed);
         // Resolve FieldPanner tuning up front so a bad preset/file fails
         // before rendering. Preset is the base; --panner-config overlays.
-        let panner_cfg: Option<reco_autocam::panners::FieldPannerConfig> = {
-            use reco_autocam::panners::{FieldPannerConfig, PRESET_NAMES};
-            let base = match args.panner_preset {
-                Some(name) => {
-                    let c = FieldPannerConfig::from_preset_name(name).ok_or_else(|| {
-                        anyhow::anyhow!(
-                            "unknown --panner-preset '{name}' (expected: {})",
-                            PRESET_NAMES.join(", ")
-                        )
-                    })?;
-                    log::info!("FieldPanner preset: {name}");
-                    Some(c)
-                }
-                None => None,
-            };
-            match args.panner_config_path {
-                Some(p) => {
-                    let contents = std::fs::read_to_string(p)
-                        .map_err(|e| anyhow::anyhow!("reading panner config {p}: {e}"))?;
-                    let cfg = if let Some(b) = base {
-                        let mut v = serde_json::to_value(&b).expect("config serializes");
-                        let over: serde_json::Value = serde_json::from_str(&contents)
-                            .map_err(|e| anyhow::anyhow!("parsing panner config {p}: {e}"))?;
-                        if let (Some(bm), serde_json::Value::Object(om)) = (v.as_object_mut(), over)
-                        {
-                            bm.extend(om);
-                        }
-                        serde_json::from_value(v)
-                            .map_err(|e| anyhow::anyhow!("applying panner config {p}: {e}"))?
-                    } else {
-                        serde_json::from_str(&contents)
-                            .map_err(|e| anyhow::anyhow!("parsing panner config {p}: {e}"))?
-                    };
-                    log::info!("FieldPanner config loaded from {p}");
-                    Some(cfg)
-                }
-                None => base,
-            }
-        };
+        let panner_cfg = resolve_panner_config(args.panner_preset, args.panner_config_path)?;
         job = job.on_session(move |session, source| {
             let info = source.info();
             let mode = match mode_str.as_str() {
@@ -408,4 +370,110 @@ fn parse_quality(s: &str) -> reco_io::output::Quality {
         log::warn!("Unknown quality '{s}', defaulting to balanced");
         reco_io::output::Quality::Balanced
     })
+}
+
+/// Resolve FieldPanner tuning from `--panner-preset` and `--panner-config`.
+///
+/// The preset is the base and the JSON file overlays only the keys it names;
+/// without a preset the file overlays [`Default`]. Returns `None` when neither
+/// is given, so the autocam keeps its own default.
+#[cfg(feature = "autocam")]
+pub(crate) fn resolve_panner_config(
+    preset: Option<&str>,
+    config_path: Option<&str>,
+) -> anyhow::Result<Option<reco_autocam::panners::FieldPannerConfig>> {
+    let overlay = match config_path {
+        Some(p) => Some(
+            std::fs::read_to_string(p)
+                .map_err(|e| anyhow::anyhow!("reading panner config {p}: {e}"))?,
+        ),
+        None => None,
+    };
+    let cfg = merge_panner_config(preset, overlay.as_deref()).map_err(|e| match config_path {
+        Some(p) => e.context(format!("panner config {p}")),
+        None => e,
+    })?;
+    if let Some(name) = preset {
+        log::info!("FieldPanner preset: {name}");
+    }
+    if let Some(p) = config_path {
+        log::info!("FieldPanner config loaded from {p}");
+    }
+    Ok(cfg)
+}
+
+/// Merge a named preset with JSON overlay text; see [`resolve_panner_config`].
+#[cfg(feature = "autocam")]
+fn merge_panner_config(
+    preset: Option<&str>,
+    overlay_json: Option<&str>,
+) -> anyhow::Result<Option<reco_autocam::panners::FieldPannerConfig>> {
+    use reco_autocam::panners::{FieldPannerConfig, PRESET_NAMES};
+    let base = match preset {
+        Some(name) => Some(FieldPannerConfig::from_preset_name(name).ok_or_else(|| {
+            anyhow::anyhow!(
+                "unknown --panner-preset '{name}' (expected: {})",
+                PRESET_NAMES.join(", ")
+            )
+        })?),
+        None => None,
+    };
+    let Some(json) = overlay_json else {
+        return Ok(base);
+    };
+    let over: serde_json::Value =
+        serde_json::from_str(json).map_err(|e| anyhow::anyhow!("parsing: {e}"))?;
+    anyhow::ensure!(over.is_object(), "expected a JSON object");
+    let mut v = serde_json::to_value(base.unwrap_or_default())?;
+    if let (Some(bm), serde_json::Value::Object(om)) = (v.as_object_mut(), over) {
+        bm.extend(om);
+    }
+    let cfg = serde_json::from_value(v).map_err(|e| anyhow::anyhow!("applying: {e}"))?;
+    Ok(Some(cfg))
+}
+
+#[cfg(all(test, feature = "autocam"))]
+mod tests {
+    use super::merge_panner_config;
+    use reco_autocam::panners::FieldPannerConfig;
+
+    #[test]
+    fn neither_preset_nor_overlay_keeps_autocam_default() {
+        assert!(merge_panner_config(None, None).unwrap().is_none());
+    }
+
+    #[test]
+    fn preset_only() {
+        let cfg = merge_panner_config(Some("action"), None).unwrap().unwrap();
+        assert_eq!(cfg, FieldPannerConfig::action());
+    }
+
+    #[test]
+    fn overlay_changes_only_named_keys_of_preset() {
+        let cfg = merge_panner_config(Some("action"), Some(r#"{"min_cluster": 1}"#))
+            .unwrap()
+            .unwrap();
+        let expected = FieldPannerConfig {
+            min_cluster: 1,
+            ..FieldPannerConfig::action()
+        };
+        assert_eq!(cfg, expected);
+    }
+
+    #[test]
+    fn overlay_without_preset_applies_to_default() {
+        let cfg = merge_panner_config(None, Some(r#"{"max_velocity_rad_per_sec": 0.6}"#))
+            .unwrap()
+            .unwrap();
+        assert_eq!(cfg.max_velocity_rad_per_sec, 0.6);
+        assert_eq!(cfg.min_cluster, FieldPannerConfig::default().min_cluster);
+    }
+
+    #[test]
+    fn rejects_unknown_preset_bad_json_and_non_object() {
+        assert!(merge_panner_config(Some("nope"), None).is_err());
+        assert!(merge_panner_config(None, Some("{")).is_err());
+        assert!(merge_panner_config(None, Some("[1]")).is_err());
+        assert!(merge_panner_config(None, Some(r#"{"min_cluster": "x"}"#)).is_err());
+    }
 }
