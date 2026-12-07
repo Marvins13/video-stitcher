@@ -424,6 +424,30 @@ enum Commands {
         #[arg(long, default_value = "field")]
         tracking: String,
 
+        /// FieldPanner tuning as a JSON file (field mode). Only the keys
+        /// present override the base, e.g. {"min_cluster":1,
+        /// "max_velocity_rad_per_sec":0.6}. Overlays on --panner-preset if both set.
+        #[arg(long = "panner-config")]
+        panner_config: Option<String>,
+
+        /// Named panner preset: broadcast (default), action, frame_all.
+        #[arg(long = "panner-preset")]
+        panner_preset: Option<String>,
+
+        /// Detector confidence threshold in (0, 1), applied to every class.
+        /// Default: the backend's own (0.10, tuned for small distant players
+        /// and the ball). Raise it (e.g. 0.35) to drop low-confidence false
+        /// people at close range.
+        #[arg(long)]
+        confidence_threshold: Option<f32>,
+
+        /// Run detection inline in the capture loop. By default a CPU
+        /// detector runs on a background thread so slow inference does not
+        /// stall capture (results arrive a few frames late). Inline mode
+        /// blocks capture for every detection.
+        #[arg(long, default_value_t = false)]
+        sync_detection: bool,
+
         /// Disable the constrained-look coverage clamp
         /// (FRICTION A13). When off, the viewport can pan into
         /// black panorama edges — useful for sweeping the full
@@ -885,6 +909,10 @@ fn main() -> anyhow::Result<()> {
             stream_url,
             dashboard_dir,
             tracking,
+            panner_config,
+            panner_preset,
+            confidence_threshold,
+            sync_detection,
             unconstrained,
             replay,
             replay_scale,
@@ -949,6 +977,10 @@ fn main() -> anyhow::Result<()> {
                     preset,
                     container: container.as_deref(),
                     tracking: &tracking,
+                    panner_preset: panner_preset.as_deref(),
+                    panner_config_path: panner_config.as_deref(),
+                    confidence_threshold,
+                    sync_detection,
                     unconstrained,
                     replay_path: replay.as_deref(),
                     replay_scale,

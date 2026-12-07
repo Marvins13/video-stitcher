@@ -28,6 +28,11 @@ pub struct DetectionPipeline {
     pub(super) detector: Option<Box<dyn UnifiedDetector>>,
     detection_interval: u64,
     pub(super) last_detections: Vec<MappedDetection>,
+    /// Set by [`enable_async`](Self::enable_async): the detector then
+    /// lives on this worker instead of in `detector`.
+    async_worker: Option<super::async_detection::AsyncDetector>,
+    /// Frame index of the last async submission (interval spacing).
+    last_async_submit: Option<u64>,
 }
 
 impl Default for DetectionPipeline {
@@ -43,6 +48,8 @@ impl DetectionPipeline {
             detector: None,
             detection_interval: 1,
             last_detections: Vec::new(),
+            async_worker: None,
+            last_async_submit: None,
         }
     }
 
@@ -53,7 +60,70 @@ impl DetectionPipeline {
 
     /// Whether a detector is attached.
     pub fn has_detector(&self) -> bool {
-        self.detector.is_some()
+        self.detector.is_some() || self.async_worker.is_some()
+    }
+
+    /// Move the detector to a background thread for CPU-resident frames.
+    ///
+    /// Afterwards [`run_detection_async`](Self::run_detection_async) never
+    /// blocks on inference; results arrive some frames later. Only the
+    /// CPU (`Yuv420p` / `Nv12`) path uses the worker - GPU-resident and
+    /// RGBA detection paths find no detector and return nothing - so
+    /// enable this only for sources that deliver CPU frames.
+    ///
+    /// Returns `Ok(false)` if no detector is attached (or async is
+    /// already on), `Err` if the worker thread cannot be spawned (the
+    /// detector is then kept for synchronous use).
+    pub fn enable_async(&mut self) -> std::io::Result<bool> {
+        if self.async_worker.is_some() {
+            return Ok(false);
+        }
+        let Some(detector) = self.detector.take() else {
+            return Ok(false);
+        };
+        match super::async_detection::AsyncDetector::spawn(detector) {
+            Ok(worker) => {
+                log::info!(
+                    "detector '{}': running on a background thread",
+                    worker.name()
+                );
+                self.async_worker = Some(worker);
+                Ok(true)
+            }
+            Err((e, detector)) => {
+                self.detector = Some(detector);
+                Err(e)
+            }
+        }
+    }
+
+    /// Whether detection runs on a background thread.
+    pub fn is_async(&self) -> bool {
+        self.async_worker.is_some()
+    }
+
+    /// Async counterpart of [`run_detection`](Self::run_detection).
+    ///
+    /// Collects a finished result if one is ready, then submits `frame`
+    /// when the worker is idle and at least `detection_interval` frames
+    /// have passed since the previous submission. Returns the detections
+    /// that arrived during this call, or `None`.
+    pub(super) fn run_detection_async(
+        &mut self,
+        frame: &crate::source::StereoFrame,
+        source_width: u32,
+        source_height: u32,
+        frame_count: u64,
+    ) -> Option<Vec<Detection>> {
+        let worker = self.async_worker.as_mut()?;
+        let arrived = worker.poll();
+        let spaced = self
+            .last_async_submit
+            .is_none_or(|last| frame_count.saturating_sub(last) >= self.detection_interval);
+        if !worker.busy() && spaced && worker.submit(frame, source_width, source_height) {
+            self.last_async_submit = Some(frame_count);
+        }
+        arrived
     }
 
     /// Whether the detector needs CUDA device pointers (OrtGpuDetector).
@@ -543,5 +613,65 @@ mod tests {
         assert_eq!(detections.len(), 2);
         assert_eq!(detections[0].camera, CameraId::Left);
         assert_eq!(detections[1].camera, CameraId::Right);
+    }
+
+    fn nv12_frame() -> crate::source::StereoFrame {
+        let plane = || crate::source::Nv12Data {
+            y: vec![0; 16],
+            uv: vec![128; 8],
+        };
+        crate::source::StereoFrame::Nv12(crate::source::Nv12FramePair {
+            left: plane(),
+            right: plane(),
+        })
+    }
+
+    #[test]
+    fn enable_async_without_detector_is_a_noop() {
+        let mut pipeline = DetectionPipeline::new();
+        assert!(!pipeline.enable_async().unwrap());
+        assert!(!pipeline.is_async());
+        assert!(
+            pipeline
+                .run_detection_async(&nv12_frame(), 4, 4, 0)
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn async_detection_delivers_results_and_respects_interval() {
+        let mut pipeline = DetectionPipeline::new();
+        pipeline.set_detector(Box::new(RecordingDetector));
+        pipeline.set_detection_interval(5);
+        assert!(pipeline.enable_async().unwrap());
+        assert!(pipeline.is_async());
+        assert!(pipeline.has_detector());
+        assert!(
+            !pipeline.enable_async().unwrap(),
+            "second enable is a no-op"
+        );
+
+        // Frame 0 is submitted; poll frames until the result shows up.
+        let frame = nv12_frame();
+        let mut got = None;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let mut fc = 0;
+        while got.is_none() {
+            assert!(std::time::Instant::now() < deadline, "no async result");
+            got = pipeline.run_detection_async(&frame, 4, 4, fc);
+            std::thread::sleep(std::time::Duration::from_millis(1));
+            if got.is_none() {
+                fc = fc.min(3) + 1; // stay below the interval: no resubmit
+            }
+        }
+        let detections = got.unwrap();
+        assert_eq!(detections.len(), 2);
+        assert_eq!(pipeline.last_async_submit, Some(0));
+
+        // Next submission only once 5 frames have passed since frame 0.
+        let _ = pipeline.run_detection_async(&frame, 4, 4, 4);
+        assert_eq!(pipeline.last_async_submit, Some(0));
+        let _ = pipeline.run_detection_async(&frame, 4, 4, 5);
+        assert_eq!(pipeline.last_async_submit, Some(5));
     }
 }

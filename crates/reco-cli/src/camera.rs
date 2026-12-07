@@ -45,6 +45,16 @@ pub struct CameraRunConfig<'a> {
     /// Tracking director: `ball`, `field`, `sweep`. Sweep mode
     /// bypasses detection entirely (no --model needed).
     pub tracking: &'a str,
+    /// Named FieldPanner preset (`broadcast`, `action`, `frame_all`).
+    pub panner_preset: Option<&'a str>,
+    /// FieldPanner JSON overlay; see `stitch --panner-config`.
+    pub panner_config_path: Option<&'a str>,
+    /// Detector confidence threshold override in (0, 1); None keeps the
+    /// backend default.
+    pub confidence_threshold: Option<f32>,
+    /// Run detection inline in the capture loop instead of on a
+    /// background thread (CPU-frame paths only).
+    pub sync_detection: bool,
     /// Disable coverage-boundary clamp on the director output.
     /// Useful in sweep mode to cover the full panorama width.
     pub unconstrained: bool,
@@ -93,6 +103,10 @@ pub fn run_camera(
         preset,
         container,
         tracking,
+        panner_preset,
+        panner_config_path,
+        confidence_threshold,
+        sync_detection,
         unconstrained,
         replay_path,
         replay_scale,
@@ -111,6 +125,22 @@ pub fn run_camera(
 
     let cal = reco_core::calibration::MatchCalibration::from_file(Path::new(calibration))?;
     let field_roi = cal.field_roi.clone();
+
+    if let Some(t) = confidence_threshold {
+        anyhow::ensure!(
+            t > 0.0 && t < 1.0,
+            "--confidence-threshold must be between 0 and 1 (exclusive), got {t}"
+        );
+    }
+
+    // Resolve panner tuning before opening the GPU and cameras, so a bad
+    // preset or file fails fast.
+    #[cfg(feature = "autocam")]
+    let panner_cfg = crate::stitch::resolve_panner_config(panner_preset, panner_config_path)?;
+    #[cfg(not(feature = "autocam"))]
+    if panner_preset.is_some() || panner_config_path.is_some() {
+        log::warn!("--panner-preset/--panner-config ignored: autocam feature is disabled");
+    }
 
     let viewport = reco_core::render::viewport::ViewportConfig {
         width,
@@ -181,9 +211,11 @@ pub fn run_camera(
             model_path.unwrap_or("")
         };
         if !effective_model.is_empty() || tracking_mode == reco_autocam::TrackingMode::Sweep {
-            let autocam_config = reco_autocam::AutocamConfig::new(effective_model)
+            let mut autocam_config = reco_autocam::AutocamConfig::new(effective_model)
                 .with_tracking_mode(tracking_mode)
                 .with_detection_interval(detection_interval);
+            autocam_config.field_panner_config = panner_cfg;
+            autocam_config.confidence_threshold = confidence_threshold;
             let autocam_config = if let Some(roi) = field_roi.as_ref() {
                 autocam_config.with_field_roi(roi.clone())
             } else {
@@ -660,6 +692,7 @@ pub fn run_camera(
     } else if use_nv12_capture {
         // NV12 path: skip nvvidconv format conversion, upload 2 planes
         let mut source = reco_io::gstreamer::camera::GstreamerNv12CameraSource::open(&cam_config)?;
+        enable_background_detection(&mut session, sync_detection);
 
         // Warm up: discard first frame (camera ISP + pipeline init)
         if let Some(pair) = source.next_pair()? {
@@ -703,6 +736,7 @@ pub fn run_camera(
         // I420 path: standard YUV420P upload with 3 planes
         use reco_core::source::FrameSource;
         let mut source = reco_io::gstreamer::camera::GstreamerCameraSource::open(&cam_config)?;
+        enable_background_detection(&mut session, sync_detection);
 
         let progress = helpers::ProgressReporter::new(30);
 
@@ -730,6 +764,23 @@ pub fn run_camera(
     }
 
     Ok(())
+}
+
+/// Move CPU detection off the capture loop unless `--sync-detection` is set.
+///
+/// Inline detection blocks capture for the whole inference (two cameras x
+/// ~160 ms for a CPU YOLO model on ARM), which drops frames and makes the
+/// file play too fast. A no-op when no detector is attached.
+fn enable_background_detection(session: &mut reco_core::session::StitchSession, sync: bool) {
+    if sync {
+        log::info!("Detection: synchronous (--sync-detection)");
+        return;
+    }
+    match session.enable_async_detection() {
+        Ok(true) => println!("Detection: background thread"),
+        Ok(false) => {}
+        Err(e) => log::warn!("Detection: background thread unavailable ({e}), running inline"),
+    }
 }
 
 fn nv12_to_yuv(

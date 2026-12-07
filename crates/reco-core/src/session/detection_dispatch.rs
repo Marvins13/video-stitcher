@@ -142,7 +142,45 @@ impl StitchSession {
         elapsed: std::time::Duration,
     ) -> Result<(), SessionError> {
         let (w, h) = self.core.pipeline().source_info();
+        if self.detection.is_async() {
+            let fresh = match self
+                .detection
+                .run_detection_async(frame, w, h, self.frame_count)
+            {
+                Some(detections) => {
+                    self.detection.last_detections = self.map_detections(detections);
+                    true
+                }
+                None => false,
+            };
+            return self.fire_sink_and_update_director(elapsed, fresh);
+        }
         self.detect_and_update_director_with(elapsed, |det| det.run_detection(frame, w, h))
+    }
+
+    /// Run the attached detector on a background thread for CPU frames.
+    ///
+    /// For live sources: [`detect_and_update_director`](Self::detect_and_update_director)
+    /// then copies a frame to the worker when it is idle and returns
+    /// immediately, instead of blocking the frame loop for the whole
+    /// inference. Detections arrive a few frames late and are applied
+    /// when they do; `detection_interval` becomes the minimum spacing
+    /// between submissions. Output is no longer frame-deterministic, so
+    /// offline (file) processing should keep the default synchronous mode.
+    ///
+    /// Only for sources that deliver CPU frames (`Yuv420p` / `Nv12`) to
+    /// `detect_and_update_director`; the GPU and RGBA detection paths
+    /// find no detector afterwards.
+    ///
+    /// Returns `Ok(false)` if no detector is attached or async is
+    /// already enabled.
+    ///
+    /// # Errors
+    ///
+    /// Returns the I/O error if the worker thread cannot be started; the
+    /// session then keeps detecting synchronously.
+    pub fn enable_async_detection(&mut self) -> std::io::Result<bool> {
+        self.detection.enable_async()
     }
 
     /// Whether detection should run on the current frame.
